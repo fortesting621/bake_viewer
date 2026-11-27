@@ -370,11 +370,14 @@ function processTexture() {
 
 function loadTexture() {
   return new Promise((resolve) => {
-    if (!sourceTex) {
-      sourceTex = new THREE.Texture();
-    }
     const img = new Image();
     img.onload = () => {
+      // Каждый раз создаём новую THREE.Texture: при обновлении существующей
+      // three.js делает texSubImage2D в прежний immutable-буфер (three.module.js),
+      // поэтому смена разрешения (4K -> 1024) оставляла старую картинку, а новую
+      // клала в её угол. Новый объект текстуры → новое выделение памяти.
+      if (sourceTex) sourceTex.dispose();
+      sourceTex = new THREE.Texture();
       sourceTex.image = img;
       sourceTex.colorSpace = THREE.NoColorSpace;
       sourceTex.flipY = false;
@@ -739,6 +742,16 @@ function updateMapsHint() {
   el.textContent = n ? `выбрано: ${n}` : 'ничего не выбрано';
 }
 
+// Состояние чекбокса «все карты»: отмечен целиком / частично / снят
+function updateAllMapsState() {
+  const all = document.getElementById('chkAllMaps');
+  if (!all) return;
+  const boxes = BAKE_MAPS.map((m) => document.getElementById('chk_' + m.id)).filter(Boolean);
+  const checked = boxes.filter((b) => b.checked).length;
+  all.checked = boxes.length > 0 && checked === boxes.length;
+  all.indeterminate = checked > 0 && checked < boxes.length;
+}
+
 function buildMapList() {
   const list = document.getElementById('mapList');
   if (!list) return;
@@ -767,7 +780,10 @@ function buildMapList() {
         name.classList.add('empty');
       }
     });
-    chk.addEventListener('change', updateMapsHint);
+    chk.addEventListener('change', () => {
+      updateAllMapsState();
+      updateMapsHint();
+    });
     row.querySelector('#clear_' + m.id).addEventListener('click', () => {
       input.value = '';
       delete mapFiles[m.id];
@@ -775,6 +791,18 @@ function buildMapList() {
       name.classList.add('empty');
     });
   }
+  const all = document.getElementById('chkAllMaps');
+  if (all) {
+    all.addEventListener('change', () => {
+      for (const m of BAKE_MAPS) {
+        const el = document.getElementById('chk_' + m.id);
+        if (el) el.checked = all.checked;
+      }
+      updateAllMapsState();
+      updateMapsHint();
+    });
+  }
+  updateAllMapsState();
   updateMapsHint();
 }
 
@@ -1240,16 +1268,28 @@ function isDrawableImage(img) {
 async function parseWithReadableMaps(root, fn) {
   const swaps = [];
   const removed = [];
-  root.traverse((o) => {
-    if (o.name === '__cage__' && o.visible && o.parent) {
-      o.parent.remove(o);
-      removed.push({ obj: o, parent: o.parent });
-      return;
-    }
-    const m = o.material;
-    if (m && m.isMaterial && m.map && !isDrawableImage(m.map.image)) swaps.push([m, m.map]);
-  });
-  wires.forEach((w) => { if (w.visible && w.parent) { w.parent.remove(w); removed.push({ obj: w, parent: w.parent }); } });
+  const roots = Array.isArray(root) ? root : [root];
+  for (const r of roots) {
+    if (!r || typeof r.traverse !== 'function') continue;
+    r.traverse((o) => {
+      if (o.name === '__cage__' && o.visible && o.parent) {
+        const parent = o.parent;
+        parent.remove(o);
+        removed.push({ obj: o, parent });
+        return;
+      }
+      const m = o.material;
+      if (m && m.isMaterial && m.map && !isDrawableImage(m.map.image)) swaps.push([m, m.map]);
+    });
+  }
+  if (typeof wires !== 'undefined' && Array.isArray(wires)) {
+    wires.forEach((w) => {
+      if (!w || !w.visible || !w.parent) return;
+      const parent = w.parent;
+      parent.remove(w);
+      removed.push({ obj: w, parent });
+    });
+  }
   let tex = null;
   let image = null;
   try {
@@ -1272,19 +1312,97 @@ async function parseWithReadableMaps(root, fn) {
   }
 }
 
+// ORM-текстура как требует glTF: R=AO, G=roughness, B=metallic.
+// three.js GLTFExporter AO в R не пакует — пишет occlusionTexture отдельной
+// картинкой (в 4K это +50 МБ). Если aoMap/roughnessMap/metalnessMap — один и
+// тот же объект текстуры, buildMetalRoughTexture возвращает его как есть,
+// а occlusionTexture ссылается на тот же image → в GLB одна текстура.
+function makeOrmTexture() {
+  const ao = mapTextures.get('ao');
+  const rough = mapTextures.get('roughness');
+  const metal = mapTextures.get('metallic');
+  if (!ao || !rough || !metal) return null;
+  const imgs = [ao.image, rough.image, metal.image];
+  if (!imgs.every((im) => im instanceof HTMLImageElement && im.width > 0 && im.height > 0)) return null;
+  const w = imgs[0].width;
+  const h = imgs[0].height;
+  if (!imgs.every((im) => im.width === w && im.height === h)) return null;
+  const cv = document.createElement('canvas');
+  cv.width = w;
+  cv.height = h;
+  const ctx = cv.getContext('2d', { willReadFrequently: true });
+  const data = imgs.map((im) => {
+    ctx.drawImage(im, 0, 0, w, h);
+    return ctx.getImageData(0, 0, w, h).data;
+  });
+  const out = ctx.createImageData(w, h);
+  for (let i = 0; i < out.data.length; i += 4) {
+    out.data[i] = data[0][i];
+    out.data[i + 1] = data[1][i + 1];
+    out.data[i + 2] = data[2][i + 2];
+    out.data[i + 3] = 255;
+  }
+  ctx.putImageData(out, 0, 0);
+  const tex = new THREE.Texture(cv);
+  tex.flipY = false;
+  tex.colorSpace = THREE.NoColorSpace;
+  tex.needsUpdate = true;
+  return tex;
+}
+
+// Плоский список клонов мешей в мировых координатах: у GLTFExporter корень
+// попадает в AuxScene, а пустышки-родители при импорте в Blender дают смещение.
+function collectExportMeshes(root, orm) {
+  root.updateMatrixWorld(true);
+  const meshes = [];
+  root.traverse((o) => {
+    if (!o.isMesh || o.name === '__cage__' || !o.geometry) return;
+    const clone = o.clone();
+    clone.geometry = o.geometry.clone();
+    clone.geometry.applyMatrix4(o.matrixWorld);
+    clone.position.set(0, 0, 0);
+    clone.quaternion.set(0, 0, 0, 1);
+    clone.scale.set(1, 1, 1);
+    clone.matrix.identity();
+    clone.matrixWorld.identity();
+    clone.userData = {};
+    if (orm) {
+      const paint = (mat) => {
+        const m = mat.clone();
+        m.aoMap = orm;
+        m.roughnessMap = orm;
+        m.metalnessMap = orm;
+        m.aoMapIntensity = 1;
+        m.needsUpdate = true;
+        return m;
+      };
+      clone.material = Array.isArray(o.material) ? o.material.map(paint) : (o.material ? paint(o.material) : o.material);
+    }
+    meshes.push(clone);
+  });
+  return meshes;
+}
+
 async function exportBakedGlb() {
   if (!currentRoot) return;
   els.exportBakedGlb.disabled = true;
   els.status.textContent = 'Экспорт GLB…';
+  let orm = null;
   try {
+    orm = makeOrmTexture();
+    const meshes = collectExportMeshes(currentRoot, orm);
+    if (meshes.length === 0) throw new Error('нет мешей для экспорта');
     const exporter = new GLTFExporter();
     const glb = await parseWithReadableMaps(
-      currentRoot, () => exporter.parseAsync(currentRoot, { binary: true }));
+      meshes,
+      () => exporter.parseAsync(meshes, { binary: true })
+    );
     downloadBlob(new Blob([glb], { type: 'model/gltf-binary' }), 'baked_model.glb');
     els.status.textContent = 'GLB сохранен';
   } catch (e) {
     els.status.textContent = 'Ошибка экспорта GLB: ' + e;
   } finally {
+    if (orm) orm.dispose();
     els.exportBakedGlb.disabled = false;
   }
 }
@@ -1295,8 +1413,12 @@ async function exportBakedFbx() {
   els.status.textContent = 'Экспорт FBX (Blender)…';
   try {
     const exporter = new GLTFExporter();
+    const meshes = collectExportMeshes(currentRoot, makeOrmTexture());
+    if (meshes.length === 0) throw new Error('нет мешей для экспорта');
     const glb = await parseWithReadableMaps(
-      currentRoot, () => exporter.parseAsync(currentRoot, { binary: true }));
+      meshes,
+      () => exporter.parseAsync(meshes, { binary: true })
+    );
     const r = await fetch('/export-fbx', {
       method: 'POST',
       headers: { 'Content-Type': 'application/octet-stream' },

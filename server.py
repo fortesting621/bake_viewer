@@ -52,6 +52,7 @@ class DecimateCfg(TypedDict):
 class ExportCfg(TypedDict):
     in_: str
     out: str
+    maps: dict[str, str]
 
 
 logger = logging.getLogger(__name__)
@@ -168,6 +169,13 @@ class Handler(http.server.SimpleHTTPRequestHandler):
     def log_message(self, *a: Any) -> None:
         pass
 
+    def _touch(self) -> None:
+        """Любой запрос = признак жизни: watchdog не должен убивать сервер,
+        пока вкладка с ним работает (Chrome троттлит таймеры в фоне)."""
+        global _last_beat, _beats_seen
+        _last_beat = time.monotonic()
+        _beats_seen = True
+
     def guess_type(self, path: str | os.PathLike[str]) -> str:
         t = super().guess_type(path)
         if t.startswith("text/") or t in ("application/javascript", "application/json"):
@@ -181,6 +189,7 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         super().end_headers()
 
     def do_GET(self) -> None:
+        self._touch()
         path = self.path.split("?")[0]
         if path == "/texture.png":
             return self.serve_file(OUT_TEX, "image/png")
@@ -211,6 +220,7 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         self.wfile.write(data)
 
     def do_POST(self) -> None:
+        self._touch()
         path = self.path.split("?")[0]
         routes: dict[str, Any] = {
             "/bake": self.do_bake,
@@ -270,7 +280,10 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         out_path = os.path.join(UPLOADS, "_export_tmp.fbx")
         with open(in_path, "wb") as f:
             f.write(body)
-        cfg = {"in": in_path, "out": out_path}
+        # FBX не умеет ORM: roughness/metallic отдаём отдельными PNG из последнего бейка
+        maps = {mid: OUT_MAPS[mid] for mid in ("roughness", "metallic")
+                if os.path.exists(OUT_MAPS[mid])}
+        cfg = {"in": in_path, "out": out_path, "maps": maps}
         p = subprocess.run(
             [BLENDER, "--background", "--python", EXPORT_SCRIPT, "--", json.dumps(cfg)],
             capture_output=True, text=True,
@@ -434,14 +447,24 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         self.wfile.write(data)
 
 
+def _busy() -> bool:
+    return bake_lock.locked() or export_lock.locked() or decimate_lock.locked()
+
+
 def watchdog() -> None:
     """Выход через HEARTBEAT_TIMEOUT молчания после первого heartbeat.
 
     Отсчёт стартует только после первого ответа фронта: пока никто не
     подключался, сервер живёт бессрочно (запуск из start.bat).
+    Пока идёт бейк/экспорт/децимация, сервер не выходит: Chrome троттлит
+    таймеры в фоновой вкладке, и heartbeat может замолчать на минуты.
     """
+    global _last_beat
     while True:
         time.sleep(5.0)
+        if _busy():
+            _last_beat = time.monotonic()
+            continue
         if _beats_seen and time.monotonic() - _last_beat > HEARTBEAT_TIMEOUT:
             print("Bake viewer: нет heartbeat %.0fs — выход" % HEARTBEAT_TIMEOUT)
             os._exit(0)

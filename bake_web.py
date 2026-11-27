@@ -3,6 +3,7 @@ import json
 import os
 import re
 import sys
+import glob
 from typing import Any, TypedDict
 
 
@@ -153,6 +154,26 @@ def resolve_source(cfg: BakeCfg, map_id: str, high_objs: list[bpy.types.Object])
         image = bpy.data.images.load(path, check_existing=False)
     else:
         image = autodetect_source(map_id, high_objs)
+        if image is None:
+            for img in bpy.data.images:
+                if img.name.startswith("bake_"):
+                    continue
+                if img.size[0] > 0 and img.size[1] > 0:
+                    image = img
+                    break
+        if image is None:
+            candidates = []
+            for p in [cfg.get("high"), cfg.get("low")]:
+                if not p:
+                    continue
+                d = os.path.dirname(p)
+                candidates.extend(glob.glob(os.path.join(d, "*.png")) + glob.glob(os.path.join(d, "*.jpg")) + glob.glob(os.path.join(d, "*.jpeg")) + glob.glob(os.path.join(d, "*.tga")) + glob.glob(os.path.join(d, "*.tif")) + glob.glob(os.path.join(d, "*.tiff")))
+            for cp in candidates:
+                try:
+                    image = bpy.data.images.load(cp, check_existing=False)
+                    break
+                except Exception:
+                    continue
     if image is None:
         raise RuntimeError(f"нет источника для карты «{label}»: загрузите файл вручную")
     image.colorspace_settings.name = colorspace
@@ -265,6 +286,34 @@ def save_png(image: bpy.types.Image, path: str) -> None:
     image.save()
 
 
+GLTF_OUTPUT_GROUP = "glTF Material Output"
+
+
+def link_gltf_occlusion(nt: bpy.types.NodeTree, image: bpy.types.Image) -> None:
+    """AO → узел glTF Material Output.Occlusion.
+
+    Без этого узла экспортёр glTF выбрасывает AO целиком. С ним — упаковывает
+    AO/roughness/metallic в одну ORM-текстуру (R=AO, G=roughness, B=metallic),
+    но только когда все три изображения одного размера (см. __gather_orm_texture).
+    """
+    group = bpy.data.node_groups.get(GLTF_OUTPUT_GROUP)
+    if group is None:
+        group = bpy.data.node_groups.new(GLTF_OUTPUT_GROUP, "ShaderNodeTree")
+        group.interface.new_socket("Occlusion", socket_type="NodeSocketFloat")
+        group.nodes.new("NodeGroupOutput")
+        group.nodes.new("NodeGroupInput")
+    out = nt.nodes.new("ShaderNodeGroup")
+    out.node_tree = group
+    out.location = (100, 300)
+    tex = nt.nodes.new("ShaderNodeTexImage")
+    tex.image = image
+    tex.location = (-900, 300)
+    sep = nt.nodes.new("ShaderNodeSeparateColor")
+    sep.location = (-450, 300)
+    nt.links.new(tex.outputs["Color"], sep.inputs["Color"])
+    nt.links.new(sep.outputs["Red"], out.inputs["Occlusion"])
+
+
 def build_final_material(images: dict[str, bpy.types.Image]) -> bpy.types.Material:
     """Материал low-poly с запечёнными картами (для экспорта GLB)."""
     m = bpy.data.materials.new("L_baked")
@@ -272,6 +321,9 @@ def build_final_material(images: dict[str, bpy.types.Image]) -> bpy.types.Materi
     nt = m.node_tree
     bsdf = nt.nodes["Principled BSDF"]
     for map_id, image in images.items():
+        if map_id == "ao":
+            link_gltf_occlusion(nt, image)
+            continue
         node = nt.nodes.new("ShaderNodeTexImage")
         node.image = image
         node.location = (-600, 0)
